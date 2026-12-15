@@ -1,521 +1,391 @@
-/* Loaf Achieved: a flour-dusted robot hoists its lopsided first sourdough.
-   Pure Node, no dependencies: analytic SDF shapes rasterised into a pixel
-   buffer with soft shading, then encoded as PNG by hand (zlib + CRC32). */
+// Loaf Achieved v2 — the joke is the composition.
+// A tiny flour-dusted robot leans hard left as a counterweight while its
+// lopsided sourdough sags and droops over the right edge of a tilted board,
+// one heavy end hanging down, crumbs falling. Pure Node stdlib: shapes are
+// painted into a pixel buffer and encoded as a 1024x1024 PNG by hand.
 import { deflateSync } from "node:zlib";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const W = 1024, H = 1024;
-const px = new Float32Array(W * H * 3);
+const buf = new Uint8ClampedArray(W * H * 4);
 
-/* ---------- colour helpers ---------- */
-type Col = [number, number, number];
-const C = (hex: string): Col => [
-  parseInt(hex.slice(1, 3), 16), parseInt(hex.slice(3, 5), 16), parseInt(hex.slice(5, 7), 16),
-];
-const mix = (a: Col, b: Col, t: number): Col => [
-  a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t,
-];
+type RGB = [number, number, number];
+const mix = (a: RGB, b: RGB, t: number): RGB =>
+  [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
 const clamp01 = (v: number) => v < 0 ? 0 : v > 1 ? 1 : v;
 
-function blend(x: number, y: number, col: Col, a: number) {
-  if (a <= 0) return;
-  const i = (y * W + x) * 3;
-  px[i] += (col[0] - px[i]) * a;
-  px[i + 1] += (col[1] - px[i + 1]) * a;
-  px[i + 2] += (col[2] - px[i + 2]) * a;
+// deterministic speckle source (fixed seed -> byte-identical reruns)
+let seed = 20261215;
+const rnd = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
+
+function blend(x: number, y: number, c: RGB, a: number) {
+  if (x < 0 || y < 0 || x >= W || y >= H || a <= 0) return;
+  const i = (y * W + x) * 4, ia = 1 - a;
+  buf[i] = c[0] * a + buf[i] * ia;
+  buf[i + 1] = c[1] * a + buf[i + 1] * ia;
+  buf[i + 2] = c[2] * a + buf[i + 2] * ia;
+  buf[i + 3] = 255;
 }
 
-/* ---------- SDF primitives (signed distance, negative inside) ---------- */
-type SDF = (x: number, y: number) => number;
-const ell = (cx: number, cy: number, rx: number, ry: number, rot = 0): SDF => {
-  const cs = Math.cos(rot), sn = Math.sin(rot);
-  return (x, y) => {
-    const dx = x - cx, dy = y - cy;
-    const u = (dx * cs + dy * sn) / rx, v = (-dx * sn + dy * cs) / ry;
-    const k = Math.sqrt(u * u + v * v);
-    return (k - 1) * Math.min(rx, ry);
-  };
-};
-const circ = (cx: number, cy: number, r: number): SDF => ell(cx, cy, r, r);
-const rrect = (cx: number, cy: number, hw: number, hh: number, r: number, rot = 0): SDF => {
-  const cs = Math.cos(rot), sn = Math.sin(rot);
-  return (x, y) => {
-    const dx = x - cx, dy = y - cy;
-    const u = Math.abs(dx * cs + dy * sn) - (hw - r);
-    const v = Math.abs(-dx * sn + dy * cs) - (hh - r);
-    const ax = Math.max(u, 0), ay = Math.max(v, 0);
-    return Math.sqrt(ax * ax + ay * ay) + Math.min(Math.max(u, v), 0) - r;
-  };
-};
-const capsule = (x1: number, y1: number, x2: number, y2: number, r: number): SDF => {
-  const vx = x2 - x1, vy = y2 - y1, len2 = vx * vx + vy * vy;
-  return (x, y) => {
-    let t = ((x - x1) * vx + (y - y1) * vy) / len2;
-    t = t < 0 ? 0 : t > 1 ? 1 : t;
-    const dx = x - (x1 + vx * t), dy = y - (y1 + vy * t);
-    return Math.sqrt(dx * dx + dy * dy) - r;
-  };
-};
-const smin = (a: number, b: number, k: number) => {
-  const h = clamp01(0.5 + 0.5 * (b - a) / k);
-  return b * (1 - h) + a * h - k * h * (1 - h);
-};
-const union = (...fs: SDF[]): SDF => (x, y) => Math.min(...fs.map((f) => f(x, y)));
-const blob = (k: number, ...fs: SDF[]): SDF => (x, y) => {
-  let d = fs[0](x, y);
-  for (let i = 1; i < fs.length; i++) d = smin(d, fs[i](x, y), k);
-  return d;
+// Paint a shape: fn returns [colour, alpha] or null outside the shape.
+// A 1px soft edge comes from fn returning fractional alpha near borders.
+function paint(x0: number, y0: number, x1: number, y1: number,
+               fn: (x: number, y: number) => [RGB, number] | null) {
+  const xa = Math.max(0, Math.floor(x0)), xb = Math.min(W - 1, Math.ceil(x1));
+  const ya = Math.max(0, Math.floor(y0)), yb = Math.min(H - 1, Math.ceil(y1));
+  for (let y = ya; y <= yb; y++)
+    for (let x = xa; x <= xb; x++) {
+      const r = fn(x + 0.5, y + 0.5);
+      if (r) blend(x, y, r[0], clamp01(r[1]));
+    }
+}
+
+const rotPt = (x: number, y: number, cx: number, cy: number, deg: number) => {
+  const a = -deg * Math.PI / 180, dx = x - cx, dy = y - cy;
+  return [cx + dx * Math.cos(a) - dy * Math.sin(a),
+          cy + dx * Math.sin(a) + dy * Math.cos(a)] as const;
 };
 
-/* Fill an SDF shape; colour may be a function of position for soft shading. */
-function fill(d: SDF, col: Col | ((x: number, y: number) => Col),
-              bbox: [number, number, number, number], alpha = 1) {
-  const x0 = Math.max(0, Math.floor(bbox[0])), x1 = Math.min(W - 1, Math.ceil(bbox[2]));
-  const y0 = Math.max(0, Math.floor(bbox[1])), y1 = Math.min(H - 1, Math.ceil(bbox[3]));
-  const isFn = typeof col === "function";
-  for (let y = y0; y <= y1; y++) {
-    for (let x = x0; x <= x1; x++) {
-      const a = clamp01(0.5 - d(x, y)) * alpha;
-      if (a > 0) blend(x, y, isFn ? (col as (x: number, y: number) => Col)(x, y) : (col as Col), a);
+// Rotated ellipse with vertical two-stop shading.
+function ellipse(cx: number, cy: number, rx: number, ry: number, deg: number,
+                 top: RGB, bot: RGB, alpha = 1) {
+  const R = Math.max(rx, ry) + 2;
+  paint(cx - R, cy - R, cx + R, cy + R, (x, y) => {
+    const [lx, ly] = rotPt(x, y, cx, cy, deg);
+    const d = ((lx - cx) / rx) ** 2 + ((ly - cy) / ry) ** 2;
+    if (d > 1.02) return null;
+    const t = clamp01((ly - (cy - ry)) / (2 * ry));
+    return [mix(top, bot, t), alpha * clamp01((1 - d) * 14 + 0.5)];
+  });
+}
+
+// Soft radial blob: shadows, glows, flour puffs.
+function puff(cx: number, cy: number, r: number, c: RGB, alpha: number, squash = 1) {
+  paint(cx - r, cy - r * squash, cx + r, cy + r * squash, (x, y) => {
+    const d = Math.hypot(x - cx, (y - cy) / squash) / r;
+    if (d >= 1) return null;
+    const f = (1 - d) * (1 - d);
+    return [c, alpha * f];
+  });
+}
+
+// Rounded rectangle, optionally rotated, vertical shading.
+function rrect(cx: number, cy: number, w: number, h: number, r: number,
+               deg: number, top: RGB, bot: RGB, alpha = 1) {
+  const R = Math.hypot(w, h) / 2 + 2;
+  paint(cx - R, cy - R, cx + R, cy + R, (x, y) => {
+    const [lx, ly] = rotPt(x, y, cx, cy, deg);
+    const qx = Math.abs(lx - cx) - (w / 2 - r), qy = Math.abs(ly - cy) - (h / 2 - r);
+    const d = Math.hypot(Math.max(qx, 0), Math.max(qy, 0)) + Math.min(Math.max(qx, qy), 0) - r;
+    if (d > 1) return null;
+    const t = clamp01((ly - (cy - h / 2)) / h);
+    return [mix(top, bot, t), alpha * clamp01(0.5 - d)];
+  });
+}
+
+// Thick segment with round caps (arms, legs, slashes, steam).
+function capsule(x1: number, y1: number, x2: number, y2: number, r: number,
+                 c: RGB, alpha = 1) {
+  const dx = x2 - x1, dy = y2 - y1, len2 = dx * dx + dy * dy;
+  paint(Math.min(x1, x2) - r - 2, Math.min(y1, y2) - r - 2,
+        Math.max(x1, x2) + r + 2, Math.max(y1, y2) + r + 2, (x, y) => {
+    const t = clamp01(((x - x1) * dx + (y - y1) * dy) / len2);
+    const d = Math.hypot(x - (x1 + dx * t), y - (y1 + dy * t));
+    if (d > r + 1) return null;
+    return [c, alpha * clamp01(r + 0.5 - d)];
+  });
+}
+
+// Filled polygon from sampled outline points; shade fn gets (x, y).
+function poly(pts: [number, number][], shade: (x: number, y: number) => RGB, alpha = 1) {
+  let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+  for (const [px, py] of pts) {
+    x0 = Math.min(x0, px); y0 = Math.min(y0, py);
+    x1 = Math.max(x1, px); y1 = Math.max(y1, py);
+  }
+  paint(x0 - 1, y0 - 1, x1 + 1, y1 + 1, (x, y) => {
+    let inside = false;
+    for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+      const [xi, yi] = pts[i], [xj, yj] = pts[j];
+      if ((yi > y) !== (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi)
+        inside = !inside;
+    }
+    return inside ? [shade(x, y), alpha] : null;
+  });
+}
+
+// Sample a closed Catmull-Rom spline through control points -> smooth blob.
+function blobOutline(ctrl: [number, number][], per = 14): [number, number][] {
+  const out: [number, number][] = [], n = ctrl.length;
+  for (let i = 0; i < n; i++) {
+    const p0 = ctrl[(i - 1 + n) % n], p1 = ctrl[i];
+    const p2 = ctrl[(i + 1) % n], p3 = ctrl[(i + 2) % n];
+    for (let k = 0; k < per; k++) {
+      const t = k / per, t2 = t * t, t3 = t2 * t;
+      out.push([0, 1].map(ax => 0.5 * (2 * p1[ax] + (-p0[ax] + p2[ax]) * t +
+        (2 * p0[ax] - 5 * p1[ax] + 4 * p2[ax] - p3[ax]) * t2 +
+        (-p0[ax] + 3 * p1[ax] - 3 * p2[ax] + p3[ax]) * t3)) as [number, number]);
     }
   }
+  return out;
 }
-/* Shape with a soft cartoon outline: expanded dark pass, then the fill. */
-function outlined(d: SDF, col: Col | ((x: number, y: number) => Col),
-                  bbox: [number, number, number, number], w = 6, line: Col = C("#5a3423")) {
-  const pad: [number, number, number, number] =
-    [bbox[0] - w - 2, bbox[1] - w - 2, bbox[2] + w + 2, bbox[3] + w + 2];
-  fill((x, y) => d(x, y) - w, line, pad);
-  fill(d, col, bbox);
-}
-/* Soft shadow / glow: alpha falls off with distance outside the shape. */
-function soft(d: SDF, col: Col, bbox: [number, number, number, number], blur: number, alpha: number) {
-  const x0 = Math.max(0, Math.floor(bbox[0])), x1 = Math.min(W - 1, Math.ceil(bbox[2]));
-  const y0 = Math.max(0, Math.floor(bbox[1])), y1 = Math.min(H - 1, Math.ceil(bbox[3]));
-  for (let y = y0; y <= y1; y++) {
-    for (let x = x0; x <= x1; x++) {
-      const t = clamp01(1 - Math.max(d(x, y), 0) / blur);
-      blend(x, y, col, alpha * t * t);
-    }
-  }
-}
-/* Vertical gradient colour function between two stops. */
-const vgrad = (top: Col, bot: Col, yTop: number, yBot: number) =>
-  (_x: number, y: number) => mix(top, bot, clamp01((y - yTop) / (yBot - yTop)));
 
-/* Deterministic speckle source. */
-let seed = 20261214;
-const rnd = () => {
-  seed = (seed * 1664525 + 1013904223) >>> 0;
-  return seed / 4294967296;
+// ---------- palette ----------
+const CREAM: RGB = [252, 238, 214], PEACH: RGB = [246, 205, 160];
+const WALL_LO: RGB = [232, 176, 128], WOOD: RGB = [166, 106, 62];
+const WOOD_DK: RGB = [128, 76, 42], TEAL: RGB = [64, 168, 160];
+const TEAL_DK: RGB = [34, 112, 110], TEAL_LT: RGB = [128, 214, 200];
+const SCREEN: RGB = [38, 52, 64], GLOW: RGB = [255, 214, 120];
+const CRUST_HI: RGB = [238, 178, 96], CRUST: RGB = [206, 128, 58];
+const CRUST_DK: RGB = [150, 84, 36], CRUMB: RGB = [250, 228, 178];
+const FLOUR: RGB = [255, 252, 244], APRON: RGB = [250, 244, 228];
+const CHEEK: RGB = [248, 150, 130], INK: RGB = [70, 44, 34];
+
+// ---------- background: warm, simple kitchen ----------
+paint(0, 0, W, H, (x, y) => {
+  const t = y / H;
+  let c = mix(CREAM, PEACH, clamp01(t * 1.5));
+  if (t > 0.62) c = mix(c, WALL_LO, clamp01((t - 0.62) * 2.2));
+  const vig = Math.hypot(x - 512, y - 470) / 760;
+  c = mix(c, [214, 150, 104], clamp01((vig - 0.55) * 0.55));
+  return [c, 1];
+});
+// big soft arch of window light behind the pair
+puff(500, 430, 470, [255, 244, 205], 0.55, 1.05);
+rrect(500, 400, 760, 700, 340, 0, [255, 240, 200], [250, 216, 168], 0.35);
+// shelf with two jars, kept quiet on the right
+rrect(858, 238, 250, 16, 7, 0, WOOD, WOOD_DK);
+rrect(800, 182, 62, 96, 14, 0, [214, 160, 110], [188, 128, 82]);
+rrect(800, 140, 66, 18, 8, 0, WOOD_DK, WOOD_DK);
+rrect(892, 196, 52, 68, 12, 0, [150, 190, 178], [112, 156, 146]);
+rrect(892, 164, 56, 16, 8, 0, WOOD_DK, WOOD_DK);
+// hanging pan, left
+capsule(128, 60, 128, 130, 6, WOOD_DK);
+ellipse(128, 196, 62, 66, 0, [120, 130, 138], [84, 94, 104]);
+ellipse(128, 192, 46, 50, 0, [150, 160, 166], [110, 120, 128]);
+// counter
+paint(0, 872, W, H, (x, y) => {
+  const t = (y - 872) / 152;
+  let c = mix([196, 132, 80], WOOD_DK, t);
+  if (Math.abs(((x + y * 2.2) % 128)) < 2) c = mix(c, WOOD_DK, 0.35);
+  return [c, 1];
+});
+rrect(512, 876, 1060, 22, 10, 0, [214, 152, 96], [186, 122, 72]);
+// spilled flour + slumped sack on the counter (the lost flour fight)
+puff(210, 924, 140, FLOUR, 0.85, 0.22);
+puff(320, 938, 90, FLOUR, 0.7, 0.2);
+poly(blobOutline([[92, 928], [96, 856], [140, 822], [196, 830], [224, 876],
+                  [218, 928]], 10),
+     (x, y) => mix([238, 220, 188], [202, 176, 136], clamp01((y - 820) / 115)));
+rrect(158, 838, 118, 34, 14, -4, [222, 200, 162], [196, 170, 128]); // folded sack top
+rrect(158, 892, 104, 30, 8, -2, [206, 128, 92], [186, 108, 74]);    // sack label band
+puff(210, 862, 52, FLOUR, 0.9, 0.45);
+// little mixing bowl right, flour heaped in it
+poly(blobOutline([[806, 892], [962, 892], [932, 946], [836, 946]], 6),
+     (x, y) => mix([214, 110, 86], [160, 72, 56], clamp01((y - 890) / 60)));
+ellipse(884, 892, 78, 20, 0, [232, 142, 116], [204, 104, 82]);
+ellipse(884, 884, 56, 17, 0, FLOUR, [238, 230, 212]);
+
+// ground shadow under robot
+puff(440, 952, 250, [120, 70, 40], 0.4, 0.16);
+
+// ---------- robot: leaning LEFT as counterweight ----------
+// braced legs: one planted, one kicked out for balance
+capsule(408, 812, 372, 906, 30, TEAL_DK);
+capsule(500, 812, 566, 894, 30, TEAL_DK);
+ellipse(356, 922, 58, 24, -6, TEAL, TEAL_DK);       // left foot flat
+ellipse(592, 908, 58, 24, 16, TEAL, TEAL_DK);       // right foot braced on toe
+rrect(356, 934, 112, 16, 8, -6, INK, INK, 0.85);
+rrect(592, 920, 112, 16, 8, 16, INK, INK, 0.85);
+
+// body, tilted with the lean
+rrect(448, 742, 252, 210, 74, -9, TEAL_LT, TEAL_DK);
+// apron over the belly, also leaning
+rrect(440, 762, 196, 188, 58, -9, APRON, [226, 210, 182]);
+capsule(372, 676, 330, 620, 11, APRON);              // apron strap up-left
+capsule(512, 668, 548, 612, 11, APRON);
+// flour handprint slapped on the apron: palm + stubby fingers + thumb
+ellipse(474, 798, 34, 30, -14, FLOUR, [240, 234, 218], 0.96);
+for (let i = 0; i < 4; i++)
+  capsule(448 + i * 17, 778, 442 + i * 19, 748 - (i === 1 || i === 2 ? 10 : 0), 8.5, FLOUR, 0.96);
+capsule(442, 800, 416, 786, 9, FLOUR, 0.96);
+puff(398, 716, 30, FLOUR, 0.8, 0.8);
+puff(430, 858, 44, FLOUR, 0.65, 0.5);
+
+// arms straining up to the tilted board
+capsule(352, 690, 300, 520, 27, TEAL);               // left upper arm
+capsule(300, 520, 316, 404, 24, TEAL);               // left forearm
+ellipse(300, 520, 30, 30, 0, TEAL_DK, TEAL_DK);      // elbow joint
+capsule(548, 676, 618, 560, 27, TEAL);               // right upper arm, stretched
+capsule(618, 560, 646, 452, 24, TEAL);               // right forearm
+ellipse(618, 560, 30, 30, 0, TEAL_DK, TEAL_DK);
+// effort wobble marks by the elbows
+capsule(238, 486, 262, 512, 6, INK, 0.55);
+capsule(228, 536, 256, 548, 6, INK, 0.55);
+capsule(676, 520, 700, 496, 6, INK, 0.55);
+
+// head: big, tilted with the lean, hopeful face
+rrect(424, 540, 330, 286, 96, -8, TEAL_LT, TEAL);
+// ear caps + antenna with a flour-dusted bobble
+ellipse(252, 552, 34, 52, -8, TEAL_DK, TEAL_DK);
+ellipse(596, 506, 34, 52, -8, TEAL_DK, TEAL_DK);
+capsule(336, 414, 272, 330, 9, TEAL_DK);
+ellipse(266, 320, 24, 24, 0, [250, 170, 90], [226, 128, 62]);
+ellipse(258, 312, 15, 11, -20, FLOUR, [240, 234, 218], 0.95);
+// face screen
+rrect(424, 548, 262, 214, 78, -8, [58, 76, 92], SCREEN);
+// flour splat slapped across one corner of the face, clear of the eye
+ellipse(314, 472, 38, 29, -18, FLOUR, [238, 230, 212], 0.96);
+ellipse(348, 448, 24, 17, -18, FLOUR, [240, 234, 218], 0.94);
+ellipse(294, 508, 20, 26, -10, FLOUR, [238, 230, 212], 0.92);
+ellipse(374, 478, 11, 9, 0, FLOUR, FLOUR, 0.9);
+// eyes: left round and hopeful, right squinting with pride/effort
+puff(366, 532, 44, GLOW, 0.5);
+ellipse(366, 532, 27, 34, -8, [255, 238, 190], GLOW);
+ellipse(374, 520, 9, 12, -8, FLOUR, FLOUR);
+capsule(450, 548, 482, 526, 12, GLOW);               // squint: proud ^ arc
+capsule(482, 526, 514, 544, 12, GLOW);
+// raised brow over the hopeful eye, effort brow over the squint
+capsule(332, 484, 400, 470, 9, GLOW, 0.9);
+capsule(452, 496, 514, 488, 9, GLOW, 0.75);
+// proud open smile: shallow three-segment arc + tiny tongue
+capsule(398, 612, 428, 630, 10, GLOW);
+capsule(428, 630, 462, 630, 10, GLOW);
+capsule(462, 630, 492, 610, 10, GLOW);
+ellipse(446, 636, 15, 9, 0, [248, 150, 140], [238, 124, 116]);
+// cheeks
+puff(326, 598, 38, CHEEK, 0.9, 0.7);
+puff(532, 574, 38, CHEEK, 0.9, 0.7);
+
+// flour cloud bursting by the head: shaded cores so it reads on cream
+for (const [cx, cy, r] of [[196, 430, 64], [254, 392, 50], [150, 480, 46],
+    [228, 474, 42], [290, 434, 36]] as const) {
+  puff(cx, cy + 8, r, [226, 206, 182], 0.55, 0.88);
+  ellipse(cx, cy, r * 0.72, r * 0.62, 0, FLOUR, [242, 234, 216], 0.92);
+}
+
+// ---------- the board: tilted hard, loaf sliding right ----------
+const board = blobOutline([[238, 344], [560, 396], [856, 450], [868, 502],
+                           [560, 452], [248, 402]], 8);
+poly(board, (x, y) => {
+  const t = clamp01((y - (322 + (x - 238) * 0.17)) / 58);
+  let c = mix([232, 182, 118], [176, 116, 66], t);
+  if (t > 0.72) c = mix(c, WOOD_DK, 0.55);           // dark front edge band
+  if (Math.abs(((y - x * 0.17) % 26)) < 2.2) c = mix(c, WOOD_DK, 0.4);
+  return c;
+});
+// board handle with a hanging hole, sticking out of the high left end
+ellipse(232, 372, 40, 26, 10, [206, 148, 92], WOOD_DK);
+ellipse(216, 374, 11, 9, 10, [240, 214, 176], [240, 214, 176]);
+// hands gripping the underside (drawn over board edge)
+ellipse(322, 398, 34, 26, 10, TEAL, TEAL_DK);
+capsule(300, 382, 296, 362, 10, TEAL);
+capsule(326, 388, 326, 366, 10, TEAL);
+ellipse(650, 452, 34, 26, 10, TEAL, TEAL_DK);
+capsule(628, 436, 624, 416, 10, TEAL);
+capsule(654, 442, 654, 420, 10, TEAL);
+// flour dusting on the board
+puff(420, 386, 90, FLOUR, 0.55, 0.22);
+puff(700, 438, 80, FLOUR, 0.5, 0.22);
+
+// ---------- THE LOAF: lopsided, sagging, drooping off the edge ----------
+// Left end stands tall; the heavy right end slumps over the board's edge and
+// hangs down like it is about to slide off entirely.
+const loafCtrl: [number, number][] = [
+  [316, 356], [330, 268], [420, 208], [524, 222], [606, 282],   // tall left dome, sagging middle
+  [716, 300], [818, 350], [876, 438], [866, 540], [796, 592],   // heavy end slumped over the edge
+  [728, 548], [712, 462], [612, 414], [470, 386], [368, 372],   // underside back along board
+];
+const loaf = blobOutline(loafCtrl, 16);
+// dark outline pass, scaled a touch about the loaf's centre
+const lc: [number, number] = [590, 400];
+poly(loaf.map(([x, y]) => [lc[0] + (x - lc[0]) * 1.022, lc[1] + (y - lc[1]) * 1.03]),
+     () => CRUST_DK);
+poly(loaf, (x, y) => {
+  const t = clamp01((y - 200) / 400);
+  let c = mix(CRUST_HI, CRUST, clamp01(t * 1.6));
+  if (t > 0.62) c = mix(c, CRUST_DK, clamp01((t - 0.62) * 1.8));
+  const sheen = Math.hypot(x - 440, y - 258) / 300;
+  c = mix(c, [252, 206, 138], clamp01(1 - sheen) * 0.55);
+  return c;
+});
+// fold crease where the loaf bends over the board's edge + stretch shade
+capsule(720, 442, 742, 518, 9, CRUST_DK, 0.3);
+capsule(740, 436, 758, 502, 6, CRUST_DK, 0.22);
+puff(800, 566, 66, CRUST_DK, 0.4, 0.7);
+// scoring slashes following the droop: tapered pale lenses of crumb
+const slash = (x1: number, y1: number, x2: number, y2: number, w: number) => {
+  const mx = (x1 + x2) / 2, my = (y1 + y2) / 2;
+  const ang = Math.atan2(y2 - y1, x2 - x1), len = Math.hypot(x2 - x1, y2 - y1);
+  const pts: [number, number][] = [];
+  for (let i = 0; i <= 10; i++) {
+    const t = i / 10, off = Math.sin(t * Math.PI) * w;
+    pts.push([x1 + (x2 - x1) * t - Math.sin(ang) * off,
+              y1 + (y2 - y1) * t + Math.cos(ang) * off]);
+  }
+  for (let i = 10; i >= 0; i--) {
+    const t = i / 10, off = Math.sin(t * Math.PI) * w * 0.55;
+    pts.push([x1 + (x2 - x1) * t + Math.sin(ang) * off,
+              y1 + (y2 - y1) * t - Math.cos(ang) * off]);
+  }
+  void mx; void my; void len;
+  poly(pts, () => CRUMB);
+  capsule(x1 + (x2 - x1) * 0.22, y1 + (y2 - y1) * 0.22,
+          x1 + (x2 - x1) * 0.78, y1 + (y2 - y1) * 0.78, w * 0.34, [255, 242, 206]);
 };
-
-/* ================= background: warm uncluttered kitchen ================= */
-for (let y = 0; y < H; y++) {
-  for (let x = 0; x < W; x++) {
-    const t = y / H;
-    let col = mix(C("#ffdfae"), C("#eda06a"), Math.pow(t, 1.25));
-    /* morning light pool behind the hero */
-    const dx = (x - 512) / 560, dy = (y - 430) / 520;
-    const glow = Math.max(0, 1 - (dx * dx + dy * dy));
-    col = mix(col, C("#fff3d2"), glow * glow * 0.75);
-    const i = (y * W + x) * 3;
-    px[i] = col[0]; px[i + 1] = col[1]; px[i + 2] = col[2];
-  }
+slash(388, 266, 490, 240, 20);
+slash(516, 294, 622, 304, 19);
+slash(664, 342, 756, 396, 18);                        // slash bends with the sag
+slash(792, 452, 806, 542, 15);                        // slash on the hanging end
+// flour dusting patches on the crust
+puff(452, 228, 74, FLOUR, 0.5, 0.42);
+puff(636, 306, 60, FLOUR, 0.45, 0.45);
+puff(806, 420, 44, FLOUR, 0.4, 0.7);
+puff(356, 316, 40, FLOUR, 0.45, 0.6);
+// steam wisps off the hot loaf: soft stacked puffs, fading upward
+for (const [sx, sy] of [[430, 176], [566, 196], [706, 248]] as const)
+  for (let i = 0; i < 4; i++)
+    puff(sx + Math.sin(i * 1.7) * 13, sy - i * 26, 17 + i * 5, FLOUR, 0.34 - i * 0.07, 0.9);
+// crumbs falling from the drooping end, with little motion trails
+for (const [cx, cy, r] of [[828, 640, 13], [786, 700, 10], [846, 742, 8],
+                           [758, 790, 7]] as const) {
+  capsule(cx, cy - r - 26, cx, cy - r - 6, 4, INK, 0.4);
+  ellipse(cx, cy, r, r * 0.85, 20, CRUST_HI, CRUST_DK);
 }
-/* arched window glow */
-const arch = blob(30, ell(512, 330, 372, 300), rrect(512, 600, 372, 330, 40));
-fill(arch, vgrad(C("#fff6da"), C("#ffd9a0"), 40, 900), [130, 20, 894, 940], 0.85);
-fill((x, y) => arch(x, y) + 14, C("#e8a266"), [130, 20, 894, 940], 0.0);
-soft((x, y) => Math.abs(arch(x, y)) - 5, C("#d98d54"), [120, 10, 904, 950], 26, 0.35);
-/* window mullions, barely there */
-fill(rrect(512, 330, 9, 300, 9), C("#eab078"), [495, 20, 530, 640], 0.18);
-fill(rrect(512, 330, 372, 9, 9), C("#eab078"), [130, 313, 894, 348], 0.14);
-/* hanging pans in the top corners, quiet silhouettes */
-for (const [cx, cy, r] of [[112, 150, 58], [918, 138, 50]] as const) {
-  fill(capsule(cx, 0, cx, cy - r + 8, 6), C("#b06a3e"), [cx - 12, 0, cx + 12, cy], 0.8);
-  fill(circ(cx, cy, r), vgrad(C("#c97e4a"), C("#9c5527"), cy - r, cy + r),
-    [cx - r, cy - r, cx + r, cy + r], 0.9);
-  fill(circ(cx, cy, r * 0.68), C("#a55f30"), [cx - r, cy - r, cx + r, cy + r], 0.8);
-  fill(ell(cx - r * 0.35, cy - r * 0.4, r * 0.3, r * 0.16, -0.6), C("#ffd9a8"),
-    [cx - r, cy - r, cx + r, cy + r], 0.5);
-}
-/* little shelf jars, far sides only */
-for (const sx of [70, 830]) {
-  fill(rrect(sx + 62, 560, 78, 9, 9), C("#a55f30"), [sx - 20, 545, sx + 145, 575], 0.85);
-  const jarCols = [C("#d96f4e"), C("#7fb069"), C("#e9c46a")];
-  for (let j = 0; j < 3; j++) {
-    const jx = sx + 18 + j * 46;
-    fill(rrect(jx, 518, 17, 34, 8), jarCols[j], [jx - 20, 478, jx + 20, 556], 0.9);
-    fill(rrect(jx, 486, 13, 7, 5), C("#8a4b2a"), [jx - 16, 476, jx + 16, 496], 0.9);
-  }
+// airborne flour speckles, clustered around the pair (deterministic)
+for (let i = 0; i < 150; i++) {
+  const x = 150 + rnd() * 720, y = 170 + rnd() * 640, r = 1.4 + rnd() * 2.8;
+  ellipse(x, y, r, r, 0, FLOUR, FLOUR, 0.3 + rnd() * 0.45);
 }
 
-/* counter */
-fill(rrect(512, 952, 560, 90, 26), vgrad(C("#b06a3e"), C("#7c3f20"), 862, 1024), [0, 856, 1024, 1024]);
-fill(ell(512, 884, 560, 34), vgrad(C("#cf8a52"), C("#a55f30"), 850, 918), [0, 846, 1024, 922]);
-for (let i = 0; i < 5; i++) {
-  const y = 934 + i * 20;
-  fill(capsule(30, y, 994, y + (i % 2 ? 4 : -3), 3), C("#6e371c"), [0, y - 8, 1024, y + 10], 0.35);
-}
-
-/* ================= arms (behind board, in front of kitchen) ================= */
-const teal = vgrad(C("#8fd0c2"), C("#4d9a94"), 380, 900);
-const armLine = C("#3d5a52");
-function arm(sx: number, sy: number, ex: number, ey: number, hx: number, hy: number) {
-  const upper = capsule(sx, sy, ex, ey, 34);
-  const fore = capsule(ex, ey, hx, hy, 30);
-  outlined(union(upper, fore), teal,
-    [Math.min(sx, ex, hx) - 45, Math.min(sy, ey, hy) - 45,
-     Math.max(sx, ex, hx) + 45, Math.max(sy, ey, hy) + 45], 6, armLine);
-  outlined(circ(ex, ey, 33), C("#57a89e"), [ex - 43, ey - 43, ex + 43, ey + 43], 6, armLine);
-  fill(circ(ex, ey, 14), C("#e07856"), [ex - 17, ey - 17, ex + 17, ey + 17]);
-  fill(circ(ex, ey, 6), C("#ffd9a8"), [ex - 8, ey - 8, ex + 8, ey + 8]);
-  /* segmented robot rings along the forearm */
-  for (const t of [0.32, 0.58, 0.82]) {
-    const rx = ex + (hx - ex) * t, ry = ey + (hy - ey) * t;
-    fill(circ(rx, ry, 30), C("#3d7a72"), [rx - 34, ry - 34, rx + 34, ry + 34], 0.35);
-    fill(circ(rx, ry, 24), C("#8fd0c2"), [rx - 28, ry - 28, rx + 28, ry + 28], 0.35);
-  }
-}
-arm(392, 712, 262, 566, 338, 402);
-arm(632, 712, 768, 580, 700, 428);
-
-/* ================= the lopsided loaf on its board ================= */
-soft(ell(512, 420, 330, 40), C("#8a4b2a"), [160, 360, 870, 480], 60, 0.3);
-const loaf = blob(46,
-  ell(352, 288, 128, 92, -0.12),     /* small left shoulder */
-  ell(478, 252, 178, 122, 0.05),     /* main dome */
-  ell(648, 282, 168, 132, 0.22),     /* heavy right mass */
-  ell(742, 352, 104, 116, 0.35),     /* sagging toward the edge */
-  ell(420, 206, 84, 62, -0.3),       /* hopeful little peak */
-);
-const crust = (x: number, y: number) => {
-  const t = clamp01((y - 130) / 330);
-  const side = clamp01((x - 300) / 560);
-  return mix(mix(C("#f0b45e"), C("#c97a2e"), t), C("#9c551f"), side * side * 0.55);
-};
-outlined(loaf, crust, [205, 105, 865, 490], 7, C("#6e371c"));
-/* toasted blotches + flour dusting on the crust */
-for (let i = 0; i < 30; i++) {
-  const x = 300 + rnd() * 500, y = 160 + rnd() * 240;
-  if (loaf(x, y) < -26) {
-    fill(ell(x, y, 12 + rnd() * 30, 8 + rnd() * 16, rnd() * 3),
-      rnd() > 0.45 ? C("#a55f24") : C("#f7cd82"), [x - 46, y - 30, x + 46, y + 30], 0.17);
-  }
-}
-for (let i = 0; i < 22; i++) {
-  const x = 320 + rnd() * 460, y = 150 + rnd() * 150;
-  if (loaf(x, y) < -18) {
-    fill(ell(x, y, 14 + rnd() * 34, 7 + rnd() * 12, rnd() * 3), C("#fff6e6"),
-      [x - 52, y - 24, x + 52, y + 24], 0.3);
-  }
-}
-/* score slashes: pale, uneven, one sliding downhill */
-const slash = (cx: number, cy: number, len: number, rot: number) => {
-  const d = ell(cx, cy, len, 13, rot);
-  fill((x, y) => d(x, y) - 5, C("#8a4b1e"), [cx - len - 14, cy - 44, cx + len + 14, cy + 44], 0.55);
-  fill(d, vgrad(C("#fff0c8"), C("#f2cf8e"), cy - 20, cy + 22),
-    [cx - len - 8, cy - 36, cx + len + 8, cy + 36]);
-};
-slash(402, 238, 66, -0.62);
-slash(540, 216, 78, -0.55);
-slash(682, 262, 62, -0.3);
-/* a bubble bump that clearly should not be there */
-outlined(circ(614, 176, 25), crust, [580, 142, 648, 210], 6, C("#6e371c"));
-fill(ell(605, 166, 10, 6, -0.6), C("#ffe9bb"), [590, 154, 620, 178], 0.8);
-/* crust highlight */
-fill(ell(452, 196, 130, 44, -0.18), C("#ffe3ac"), [310, 140, 600, 260], 0.4);
-
-/* board, tilted so the loaf is visibly winning the argument */
-const board = rrect(512, 392, 330, 24, 24, 0.055);
-outlined(board, vgrad(C("#cf8a52"), C("#9c5a2c"), 362, 428), [172, 336, 852, 452], 6, C("#6e371c"));
-for (const gy of [-9, 3, 13]) {
-  fill(capsule(226, 392 + gy - 16, 800, 392 + gy + 16, 3), C("#8a4b2a"),
-    [210, 350, 816, 440], 0.4);
-}
-fill(circ(196, 376, 13), C("#7c3f20"), [178, 358, 214, 394]); /* board handle hole end */
-
-/* the sag: a lobe of loaf drooping over the board's front edge */
-const sag = blob(34, ell(772, 420, 84, 102, 0.3), ell(738, 498, 46, 58, 0.15));
-outlined(sag, crust, [668, 300, 872, 572], 7, C("#6e371c"));
-fill(ell(748, 384, 34, 52, 0.3), C("#f7cd82"), [700, 322, 800, 446], 0.45);
-fill(ell(730, 520, 16, 10, 0), C("#fff0c8"), [708, 504, 754, 538], 0.7);
-/* crumbs escaping on the low side */
-for (const [x, y, r] of [[862, 520, 13], [838, 586, 10], [884, 640, 8], [812, 660, 7]] as const) {
-  outlined(circ(x, y, r), C("#c97a2e"), [x - r - 8, y - r - 8, x + r + 8, y + r + 8], 4, C("#6e371c"));
-}
-for (const [x, y] of [[846, 492], [872, 578]] as const) {
-  fill(capsule(x, y, x + 26, y + 40, 4), C("#a55f30"), [x - 8, y - 8, x + 36, y + 50], 0.5);
-}
-/* steam curls */
-for (const sx of [408, 548, 672]) {
-  for (let i = 0; i < 16; i++) {
-    const t = i / 15;
-    const x = sx + Math.sin(t * 5.2 + sx) * 22 * t;
-    const y = 168 - t * 118;
-    fill(circ(x, y, 7 + t * 15), C("#ffffff"), [x - 26, y - 26, x + 26, y + 26], 0.16 * (1 - t * 0.5));
-  }
-}
-/* proud sparkles */
-function sparkle(cx: number, cy: number, s: number) {
-  const star: SDF = (x, y) => {
-    const dx = Math.abs(x - cx) / s, dy = Math.abs(y - cy) / s;
-    return (Math.pow(dx, 0.62) + Math.pow(dy, 0.62) - 1) * s * 0.45;
-  };
-  fill(star, C("#ffcf5e"), [cx - s, cy - s, cx + s, cy + s], 0.95);
-}
-sparkle(226, 188, 42); sparkle(820, 196, 50); sparkle(876, 336, 34); sparkle(182, 318, 28);
-sparkle(300, 96, 26); sparkle(716, 92, 30);
-
-/* mitten hands gripping the board */
-function hand(hx: number, hy: number, flip: number) {
-  outlined(ell(hx, hy, 42, 34, flip * 0.3), C("#e07856"),
-    [hx - 54, hy - 46, hx + 54, hy + 46], 6, armLine);
-  for (let f = 0; f < 3; f++) {
-    const fx = hx + flip * (f - 1) * 24;
-    outlined(capsule(fx, hy - 26, fx + flip * 6, hy - 52, 11), C("#e07856"),
-      [fx - 20, hy - 70, fx + 20, hy - 12], 5, armLine);
-  }
-  fill(ell(hx - 12, hy - 12, 16, 9, -0.5), C("#ffb08a"), [hx - 32, hy - 26, hx + 8, hy + 2], 0.8);
-}
-hand(338, 402, 1);
-hand(700, 434, -1);
-
-/* ================= robot body ================= */
-soft(ell(512, 900, 240, 34), C("#5f2f16"), [250, 850, 780, 950], 44, 0.45);
-/* legs and shoes, planted wide with effort */
-for (const lx of [442, 584]) {
-  outlined(capsule(lx, 828, lx + (lx < 512 ? -34 : 34), 884, 27), C("#4d9a94"),
-    [lx - 72, 792, lx + 72, 920], 6, armLine);
-}
-for (const [fx, flip] of [[398, -1], [630, 1]] as const) {
-  outlined(ell(fx, 898, 66, 27, flip * 0.04), vgrad(C("#ef8a63"), C("#c9552f"), 868, 926),
-    [fx - 78, 862, fx + 78, 934], 6, C("#6e371c"));
-  fill(ell(fx - 22, 886, 26, 9, -0.15), C("#ffd0b0"), [fx - 54, 872, fx + 10, 902], 0.8);
-  fill(ell(fx + flip * 30, 892, 24, 12, 0), C("#ffffff"), [fx - 2, 874, fx + 62, 912], 0.75);
-}
-/* torso */
-const torso = blob(40, ell(512, 748, 168, 140), rrect(512, 812, 152, 92, 60));
-outlined(torso, teal, [332, 596, 692, 916], 7, armLine);
-fill(ell(438, 700, 52, 86, 0.35), C("#c8ece2"), [374, 602, 502, 800], 0.5);
-/* apron: cream, flour-dusted, with a pocket; short enough to show the shoes */
-const apron = blob(30, rrect(512, 766, 128, 104, 46), ell(512, 856, 132, 40));
-outlined(apron, vgrad(C("#fff8ec"), C("#f3dfc2"), 656, 900),
-  [368, 648, 656, 908], 6, C("#8a6a4a"));
-const pocket = rrect(512, 820, 56, 42, 14);
-outlined(pocket, C("#f7e8ce"), [446, 768, 578, 872], 5, C("#8a6a4a"));
-/* wheat stalk embroidered on the pocket */
-fill(capsule(512, 850, 512, 800, 4), C("#c98a2e"), [502, 792, 522, 858]);
-for (let i = 0; i < 3; i++) {
-  const y = 808 + i * 14;
-  fill(ell(498, y, 13, 6, -0.7), C("#e0a83e"), [480, y - 14, 516, y + 14]);
-  fill(ell(526, y, 13, 6, 0.7), C("#e0a83e"), [508, y - 14, 544, y + 14]);
-}
-/* flour all over the apron */
-for (let i = 0; i < 26; i++) {
-  const x = 408 + rnd() * 208, y = 692 + rnd() * 180;
-  if (apron(x, y) < -14) {
-    fill(ell(x, y, 10 + rnd() * 30, 7 + rnd() * 16, rnd() * 3), C("#ffffff"),
-      [x - 44, y - 28, x + 44, y + 28], 0.55);
-  }
-}
-fill(ell(446, 752, 46, 30, 0.4), C("#ffffff"), [392, 712, 502, 794], 0.85);
-fill(ell(596, 762, 36, 24, -0.3), C("#ffffff"), [552, 730, 640, 796], 0.8);
-/* coral collar band over the apron top, with a glowing heart light */
-outlined(ell(512, 704, 116, 27),
-  vgrad(C("#f08a63"), C("#d95f3d"), 672, 734), [388, 668, 636, 740], 6, C("#6e371c"));
-fill(ell(448, 694, 34, 9, -0.15), C("#ffb08a"), [408, 678, 490, 712], 0.8);
-soft(circ(512, 704, 20), C("#ffcf5e"), [478, 670, 546, 738], 26, 0.65);
-fill(blob(10, circ(503, 698, 9), circ(521, 698, 9), ell(512, 710, 11, 12)),
-  C("#ffe9a8"), [488, 682, 536, 728]);
-
-/* ================= head ================= */
-/* ear knobs */
-for (const ex of [318, 706]) {
-  outlined(circ(ex, 566, 40), vgrad(C("#f08a63"), C("#c9552f"), 520, 614),
-    [ex - 52, 514, ex + 52, 618], 6, C("#6e371c"));
-  fill(circ(ex, 566, 17), C("#ffd9a8"), [ex - 20, 543, ex + 20, 589]);
-}
-const head = blob(36, ell(512, 548, 192, 162), rrect(512, 592, 172, 116, 70));
-outlined(head, vgrad(C("#9fd8cb"), C("#57a89e"), 380, 716), [308, 374, 716, 722], 7, armLine);
-fill(ell(420, 472, 74, 40, -0.5), C("#d8f2ea"), [336, 420, 508, 528], 0.65);
-/* flour cap dumped on top of the head, dripping */
-const flourCap = blob(26,
-  ell(448, 420, 118, 52, -0.14), ell(540, 404, 84, 46, 0.1),
-  ell(382, 462, 30, 52, 0.2), ell(636, 448, 24, 40, -0.15), ell(486, 452, 26, 38, 0));
-fill(flourCap, vgrad(C("#ffffff"), C("#f3e4cc"), 350, 520), [316, 344, 676, 530], 0.97);
-for (let i = 0; i < 18; i++) {
-  const x = 360 + rnd() * 300, y = 392 + rnd() * 70;
-  fill(circ(x, y, 3 + rnd() * 7), C("#ffffff"), [x - 12, y - 12, x + 12, y + 12], 0.9);
-}
-/* face plate */
-const face = ell(512, 566, 150, 124);
-outlined(face, vgrad(C("#fff6e6"), C("#f7dfba"), 440, 692), [352, 432, 672, 700], 6, C("#8a6a4a"));
-/* flour smears on the face */
-fill(ell(420, 512, 58, 34, 0.5), C("#ffffff"), [352, 468, 488, 558], 0.62);
-fill(ell(606, 622, 48, 28, -0.4), C("#ffffff"), [548, 586, 664, 660], 0.6);
-fill(ell(560, 486, 40, 20, 0.2), C("#ffffff"), [512, 458, 610, 516], 0.55);
-/* robot panel seam and rivets around the face plate */
-for (let i = 0; i <= 22; i++) {
-  const a = Math.PI * (0.08 + 0.84 * (i / 22));
-  const x = 512 + Math.cos(a) * 172, y = 566 - Math.sin(a) * 146;
-  if (y > 452) fill(circ(x, y, 4), C("#3d7a72"), [x - 7, y - 7, x + 7, y + 7], 0.55);
-}
-for (const [rx, ry] of [[352, 620], [672, 620], [368, 486], [656, 486]] as const) {
-  outlined(circ(rx, ry, 11), C("#c8ece2"), [rx - 16, ry - 16, rx + 16, ry + 16], 4, armLine);
-  fill(capsule(rx - 6, ry, rx + 6, ry, 3), C("#3d7a72"), [rx - 10, ry - 6, rx + 10, ry + 6]);
-}
-/* cheeks */
-fill(ell(416, 612, 34, 20, 0), C("#f6a08a"), [376, 586, 456, 638], 0.75);
-fill(ell(612, 612, 34, 20, 0), C("#f6a08a"), [572, 586, 652, 638], 0.75);
-/* open eye, gazing up at the loaf */
-soft(circ(452, 548, 40), C("#ffbf47"), [396, 492, 508, 604], 34, 0.55);
-outlined(ell(452, 548, 31, 40), C("#3a2a20"), [413, 500, 491, 596], 5, C("#5a3423"));
-fill(ell(452, 540, 21, 29), vgrad(C("#ffd97a"), C("#f59a2e"), 508, 572), [426, 506, 478, 574]);
-fill(ell(452, 530, 11, 15), C("#4a2c14"), [437, 511, 467, 549]);
-fill(circ(442, 520, 7), C("#ffffff"), [432, 510, 452, 530]);
-fill(circ(462, 546, 4), C("#ffffff"), [455, 539, 469, 553], 0.9);
-/* raised brow over the open eye */
-for (let i = 0; i <= 10; i++) {
-  const t = i / 10, x = 416 + t * 72, y = 492 - Math.sin(t * Math.PI) * 16;
-  fill(circ(x, y, 7), C("#5a4632"), [x - 10, y - 10, x + 10, y + 10]);
-}
-/* squinting eye: a proud glowing crescent */
-soft(ell(576, 548, 46, 26), C("#ffbf47"), [516, 508, 636, 588], 36, 0.6);
-for (let i = 0; i <= 16; i++) {
-  const t = i / 16, x = 538 + t * 78;
-  const y = 556 - Math.sin(t * Math.PI) * 26;
-  fill(circ(x, y, 13 - Math.abs(t - 0.5) * 8), C("#f59a2e"), [x - 16, y - 16, x + 16, y + 16]);
-}
-for (let i = 0; i <= 16; i++) {
-  const t = i / 16, x = 540 + t * 74;
-  const y = 552 - Math.sin(t * Math.PI) * 25;
-  fill(circ(x, y, 6), C("#4a2c14"), [x - 9, y - 9, x + 9, y + 9]);
-}
-/* little proud nose bolt */
-fill(circ(514, 586, 9), C("#e07856"), [502, 574, 526, 598]);
-fill(circ(511, 583, 3), C("#ffd0b0"), [506, 578, 516, 588]);
-/* open proud smile with tongue */
-const mouth = ell(514, 632, 42, 30);
-fill(mouth, C("#6e3226"), [466, 596, 562, 668]);
-fill(ell(514, 614, 46, 26), C("#fff3dd"), [462, 582, 566, 644]);
-fill(ell(514, 646, 24, 13), C("#f28b82"), [486, 628, 542, 662]);
-for (let i = 0; i <= 12; i++) {
-  const t = i / 12, x = 474 + t * 80;
-  const y = 626 + Math.sin(t * Math.PI) * 26;
-  fill(circ(x, y, 5), C("#6e3226"), [x - 8, y - 8, x + 8, y + 8]);
-}
-/* chin flour drip */
-fill(ell(470, 682, 16, 24, 0.15), C("#ffffff"), [448, 652, 492, 712], 0.9);
-
-/* flour cloud puffs around the shoulders */
-for (const [x, y, r] of [[300, 700, 36], [252, 748, 27], [724, 706, 34], [776, 756, 26],
-                         [330, 640, 24], [700, 640, 22]] as const) {
-  soft(circ(x, y, r), C("#ffffff"), [x - r - 30, y - r - 30, x + r + 30, y + r + 30], 30, 0.3);
-  fill(circ(x, y, r * 0.72), C("#ffffff"), [x - r, y - r, x + r, y + r], 0.34);
-}
-/* flour motes in the air */
-for (let i = 0; i < 90; i++) {
-  const x = 120 + rnd() * 784, y = 120 + rnd() * 720;
-  fill(circ(x, y, 2 + rnd() * 4), C("#ffffff"), [x - 8, y - 8, x + 8, y + 8], 0.5);
-}
-
-/* ================= props on the counter ================= */
-/* tipped flour sack, spilling */
-soft(ell(168, 902, 130, 26), C("#5f2f16"), [28, 862, 312, 942], 36, 0.4);
-fill(ell(196, 902, 128, 24), C("#ffffff"), [60, 872, 328, 932], 0.9);
-const sack = blob(24, rrect(158, 812, 76, 88, 30, 0.16), ell(196, 742, 58, 34, 0.3));
-outlined(sack, vgrad(C("#f3e2c2"), C("#d9b988"), 700, 910), [66, 694, 262, 916], 6, C("#8a6a4a"));
-fill(ell(206, 738, 52, 26, 0.3), C("#ffffff"), [146, 704, 266, 776]);
-outlined(rrect(150, 820, 46, 52, 12, 0.16), C("#fff8ec"), [96, 760, 206, 882], 5, C("#8a6a4a"));
-fill(capsule(150, 852, 150, 800, 4), C("#c98a2e"), [140, 792, 160, 860]);
-for (let i = 0; i < 3; i++) {
-  const y = 806 + i * 14;
-  fill(ell(136, y, 12, 6, -0.7), C("#e0a83e"), [118, y - 14, 154, y + 14]);
-  fill(ell(164, y, 12, 6, 0.7), C("#e0a83e"), [146, y - 14, 182, y + 14]);
-}
-for (let i = 0; i < 14; i++) {
-  const x = 96 + rnd() * 190, y = 884 + rnd() * 26;
-  fill(circ(x, y, 3 + rnd() * 6), C("#ffffff"), [x - 10, y - 10, x + 10, y + 10], 0.9);
-}
-/* mixing bowl with a spoon, right side */
-soft(ell(862, 904, 104, 22), C("#5f2f16"), [746, 868, 980, 942], 34, 0.4);
-fill(capsule(902, 838, 958, 748, 11), C("#b06a3e"), [884, 730, 976, 856]);
-outlined(ell(962, 738, 22, 30, 0.55), C("#cf8a52"), [930, 698, 994, 778], 5, C("#6e371c"));
-const bowl = blob(20, ell(862, 856, 96, 52), rrect(862, 830, 96, 26, 12));
-outlined(bowl, vgrad(C("#e07856"), C("#b84a2c"), 800, 912), [756, 794, 968, 918], 6, C("#6e371c"));
-fill(ell(862, 824, 88, 22), C("#8a3a22"), [768, 796, 956, 852]);
-fill(ell(862, 820, 76, 18), C("#ffffff"), [780, 796, 944, 846], 0.95);
-fill(ell(830, 862, 40, 14, -0.2), C("#ffb08a"), [784, 842, 878, 884], 0.6);
-
-/* gentle vignette to keep the eye centre-frame */
-for (let y = 0; y < H; y++) {
-  for (let x = 0; x < W; x++) {
-    const dx = (x - 512) / 720, dy = (y - 512) / 720;
-    const v = Math.max(0, dx * dx + dy * dy - 0.55);
-    const i = (y * W + x) * 3, f = 1 - Math.min(0.22, v * 0.3);
-    px[i] *= f; px[i + 1] *= f; px[i + 2] *= f;
-  }
-}
-
-/* ================= PNG encoder (CRC32 + zlib, adaptive filters) ================= */
-const crcTable = new Int32Array(256);
-for (let n = 0; n < 256; n++) {
+// ---------- PNG encode (hand-written, zlib from stdlib) ----------
+const crcTable = new Int32Array(256).map((_, n) => {
   let c = n;
   for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-  crcTable[n] = c;
-}
-function crc32(buf: Buffer): number {
-  let c = 0xffffffff;
-  for (let i = 0; i < buf.length; i++) c = crcTable[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
-  return (c ^ 0xffffffff) >>> 0;
-}
+  return c;
+});
+const crc32 = (b: Buffer) => {
+  let c = -1;
+  for (const v of b) c = crcTable[(c ^ v) & 0xff] ^ (c >>> 8);
+  return (c ^ -1) >>> 0;
+};
 function chunk(type: string, data: Buffer): Buffer {
-  const len = Buffer.alloc(4);
-  len.writeUInt32BE(data.length, 0);
-  const body = Buffer.concat([Buffer.from(type, "ascii"), data]);
-  const crc = Buffer.alloc(4);
-  crc.writeUInt32BE(crc32(body), 0);
-  return Buffer.concat([len, body, crc]);
+  const head = Buffer.alloc(8);
+  head.writeUInt32BE(data.length, 0);
+  head.write(type, 4, "ascii");
+  const tail = Buffer.alloc(4);
+  tail.writeUInt32BE(crc32(Buffer.concat([head.subarray(4), data])), 0);
+  return Buffer.concat([head, data, tail]);
 }
-const raw = Buffer.alloc(H * (1 + W * 3));
+const raw = Buffer.alloc(H * (1 + W * 4));
 for (let y = 0; y < H; y++) {
-  const rowOff = y * (1 + W * 3);
-  let bestType = 0, bestScore = Infinity, bestRow: Buffer | null = null;
-  for (let type = 0; type <= 4; type++) {
-    const row = Buffer.alloc(W * 3);
-    let score = 0;
-    for (let x = 0; x < W * 3; x++) {
-      const cur = Math.round(Math.max(0, Math.min(255, px[y * W * 3 + x])));
-      const left = x >= 3 ? Math.round(Math.max(0, Math.min(255, px[y * W * 3 + x - 3]))) : 0;
-      const up = y > 0 ? Math.round(Math.max(0, Math.min(255, px[(y - 1) * W * 3 + x]))) : 0;
-      const upLeft = y > 0 && x >= 3
-        ? Math.round(Math.max(0, Math.min(255, px[(y - 1) * W * 3 + x - 3]))) : 0;
-      let pred = 0;
-      if (type === 1) pred = left;
-      else if (type === 2) pred = up;
-      else if (type === 3) pred = (left + up) >> 1;
-      else if (type === 4) {
-        const p = left + up - upLeft;
-        const pa = Math.abs(p - left), pb = Math.abs(p - up), pc = Math.abs(p - upLeft);
-        pred = pa <= pb && pa <= pc ? left : pb <= pc ? up : upLeft;
-      }
-      const v = (cur - pred) & 0xff;
-      row[x] = v;
-      score += v < 128 ? v : 256 - v;
-    }
-    if (score < bestScore) { bestScore = score; bestType = type; bestRow = row; }
-  }
-  raw[rowOff] = bestType;
-  bestRow!.copy(raw, rowOff + 1);
+  raw[y * (1 + W * 4)] = 0; // filter: none
+  raw.set(buf.subarray(y * W * 4, (y + 1) * W * 4), y * (1 + W * 4) + 1);
 }
 const ihdr = Buffer.alloc(13);
-ihdr.writeUInt32BE(W, 0);
-ihdr.writeUInt32BE(H, 4);
-ihdr[8] = 8;  /* bit depth */
-ihdr[9] = 2;  /* truecolour RGB */
+ihdr.writeUInt32BE(W, 0); ihdr.writeUInt32BE(H, 4);
+ihdr[8] = 8; ihdr[9] = 6; // 8-bit RGBA
 const png = Buffer.concat([
   Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
   chunk("IHDR", ihdr),
@@ -523,7 +393,7 @@ const png = Buffer.concat([
   chunk("IEND", Buffer.alloc(0)),
 ]);
 
-const outDir = process.env.MAKEFUN_OUTPUT_DIR || "/output";
+const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
 mkdirSync(outDir, { recursive: true });
 writeFileSync(join(outDir, "entry.png"), png);
-console.log(`entry.png ${W}x${H} ${png.length} bytes -> ${join(outDir, "entry.png")}`);
+console.log(`entry.png ${W}x${H} ${png.length} bytes -> ${outDir}`);
